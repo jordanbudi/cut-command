@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no" />
+<meta name="theme-color" content="#0D1117" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Cut Command" />
+<link rel="manifest" href="manifest.json" />
+<link rel="apple-touch-icon" href="icon-192.png" />
+<title>Cut Command</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap');
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; margin: 0; padding: 0; }
+  html, body { background: #0D1117; }
+  input, select, button { outline: none; font-family: inherit; }
+  button { cursor: pointer; border: none; }
+  select { -webkit-appearance: none; appearance: none; }
+  #root { max-width: 560px; margin: 0 auto; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.10/babel.min.js"></script>
+
+<script type="text/babel">
+const { useState, useEffect, useMemo, useCallback } = React;
+
+// ─── Plan constants ───────────────────────────────────────────────────────────
+const DAY_TYPES = {
+  training: { label: "TRAINING", cal: 1780, p: 160, c: 161, f: 55, tint: "#58A6FF" },
+  rest:     { label: "REST",     cal: 1450, p: 160, c: 101, f: 45, tint: "#8B98A8" },
+  refeed:   { label: "REFEED",   cal: 2000, p: 160, c: 216, f: 55, tint: "#FFB454" },
+  recovery: { label: "RECOVERY", cal: 1700, p: 160, c: 170, f: 48, tint: "#A78BFA" },
+};
+const RUN_TIERS = {
+  none: { label: "No run",        calAdj: 0,   cAdj: 0  },
+  easy: { label: "Easy <30m",     calAdj: 0,   cAdj: 0  },
+  mod:  { label: "Mod 30-45m",    calAdj: 200, cAdj: 27 },
+  hard: { label: "Hard/PT 45-60m",calAdj: 330, cAdj: 48 },
+  long: { label: "Long 60m+",     calAdj: 500, cAdj: 70 },
+};
+const ILLNESS = { cal: 2000, p: 160, c: 200, f: 60 };
+const BEDTIME = 22.5; // 10:30pm — decision engine anchors to time REMAINING, not clock time
+
+const weekdayType = (d) => {
+  const wd = d.getDay();
+  if (wd === 1 || wd === 3 || wd === 5) return "training";
+  if (wd === 6) return "refeed";
+  return "rest";
+};
+const dObj = (ds) => new Date(ds + "T12:00:00");
+const fmtDate = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+const todayStr = () => fmtDate(new Date());
+const EMPTY_DAY = { meals: [], override: null, run: "none", ill: false };
+
+// Pure target calculator — works for any stored day on any date
+function targetsFor(dateStr, dayData) {
+  const base = dayData.override || weekdayType(dObj(dateStr));
+  const dt = DAY_TYPES[base];
+  const r = RUN_TIERS[dayData.run] || RUN_TIERS.none;
+  return dayData.ill ? ILLNESS : { cal: dt.cal + r.calAdj, p: dt.p, c: dt.c + r.cAdj, f: dt.f };
+}
+
+const PRESETS = [
+  { group: "Breakfast - Training", items: [
+    { name: "Oats + UF milk + espresso", cal: 410, p: 33, c: 43, f: 11 },
+    { name: "Patty scramble + sourdough", cal: 390, p: 31, c: 28, f: 14 },
+    { name: "Salmon toast (cream cheese)", cal: 390, p: 30, c: 24, f: 14 },
+    { name: "Salmon toast (tzatziki)", cal: 340, p: 31, c: 24, f: 6 },
+  ]},
+  { group: "Breakfast - Rest", items: [
+    { name: "Salmon toast (cc, rest)", cal: 310, p: 22, c: 22, f: 12 },
+    { name: "Salmon toast (tz, rest)", cal: 265, p: 22, c: 21, f: 5 },
+    { name: "Patty scramble (rest)", cal: 355, p: 30, c: 22, f: 10 },
+    { name: "Breakfast tacos x3", cal: 435, p: 37, c: 26, f: 13 },
+  ]},
+  { group: "Workout window", items: [
+    { name: "Shake + banana pouch", cal: 330, p: 41, c: 25, f: 2 },
+    { name: "Protein shake only", cal: 240, p: 40, c: 3, f: 2 },
+    { name: "Banana pouch only", cal: 90, p: 1, c: 21, f: 0 },
+    { name: "Pre-WO snack (pouch+yogurt)", cal: 200, p: 11, c: 27, f: 0 },
+  ]},
+  { group: "Cafe / lunch", items: [
+    { name: "Avocado toast + matcha", cal: 390, p: 23, c: 37, f: 14 },
+    { name: "Wed carb lunch (chicken+rice)", cal: 430, p: 28, c: 38, f: 10 },
+    { name: "Rest lunch (fish/shrimp+rice)", cal: 400, p: 36, c: 25, f: 8 },
+    { name: "Refeed carb lunch", cal: 580, p: 30, c: 62, f: 10 },
+  ]},
+  { group: "Flex / social", items: [
+    { name: "Burger: bun + cheese", cal: 610, p: 38, c: 42, f: 31 },
+    { name: "Bunless burger + cheese", cal: 330, p: 44, c: 2, f: 16 },
+    { name: "Carne asada steak 150g", cal: 330, p: 40, c: 0, f: 18 },
+    { name: "Grilled chicken leg", cal: 180, p: 22, c: 0, f: 10 },
+    { name: "Street tortillas x3", cal: 140, p: 4, c: 22, f: 4 },
+    { name: "Pizza slice (typical)", cal: 285, p: 12, c: 36, f: 10 },
+  ]},
+  { group: "Snacks", items: [
+    { name: "Greek yogurt 3/4 cup", cal: 100, p: 17, c: 6, f: 0 },
+    { name: "Cottage cheese 1/2 cup", cal: 100, p: 14, c: 4, f: 1 },
+    { name: "Banana + yogurt", cal: 220, p: 17, c: 33, f: 0 },
+    { name: "Protein latte", cal: 231, p: 30, c: 14, f: 7 },
+  ]},
+  { group: "Dinners", items: [
+    { name: "Training dinner (180g protein)", cal: 480, p: 38, c: 38, f: 15 },
+    { name: "Rest dinner (220g portion)", cal: 430, p: 42, c: 22, f: 9 },
+    { name: "Refeed dinner", cal: 490, p: 34, c: 46, f: 14 },
+  ]},
+];
+
+const store = {
+  get: (key, fallback) => {
+    try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }
+    catch { return fallback; }
+  },
+  set: (key, obj) => {
+    try { localStorage.setItem(key, JSON.stringify(obj)); }
+    catch (e) { console.error("Storage error:", e); }
+  },
+  allKeys: () => { try { return Object.keys(localStorage); } catch { return []; } },
+};
+
+const T = {
+  bg: "#0D1117", panel: "#161C24", panel2: "#1C2430", line: "#26303D",
+  text: "#E8EDF2", dim: "#8B98A8", faint: "#5A6675",
+  green: "#3FDC97", amber: "#FFB454", red: "#FF6B6B", blue: "#58A6FF", violet: "#A78BFA",
+};
+const mono = "'JetBrains Mono', ui-monospace, Menlo, monospace";
+const sans = "'Barlow Semi Condensed', -apple-system, system-ui, sans-serif";
+
+function Gauge({ value, max, color }) {
+  const SEGS = 20;
+  const filled = Math.max(0, Math.min(SEGS, Math.round((value / max) * SEGS)));
+  return (
+    <div style={{ display: "flex", gap: 3 }}>
+      {Array.from({ length: SEGS }).map((_, i) => (
+        <div key={i} style={{ flex: 1, height: 10, borderRadius: 2, background: i < filled ? color : T.line, transition: "background 240ms ease" }} />
+      ))}
+    </div>
+  );
+}
+function Stat({ label, val, sub, color }) {
+  return (
+    <div style={{ flex: 1, textAlign: "center" }}>
+      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 700, color: color || T.text }}>{val}</div>
+      <div style={{ fontSize: 10, letterSpacing: 1.5, color: T.faint, marginTop: 2 }}>{label}</div>
+      {sub && <div style={{ fontFamily: mono, fontSize: 11, color: T.dim, marginTop: 1 }}>{sub}</div>}
+    </div>
+  );
+}
+
+function App() {
+  const [tab, setTab] = useState("today");
+  const [viewDate, setViewDate] = useState(todayStr());
+  const [day, setDay] = useState(EMPTY_DAY);
+  const [weights, setWeights] = useState({});
+  const [loaded, setLoaded] = useState(false);
+  const [custom, setCustom] = useState({ name: "", cal: "", p: "", c: "", f: "" });
+  const [wInput, setWInput] = useState("");
+  const [openGroup, setOpenGroup] = useState(null);
+  const [toast, setToast] = useState("");
+
+  const isToday = viewDate === todayStr();
+
+  useEffect(() => {
+    setDay(store.get(`day:${viewDate}`, EMPTY_DAY));
+    setWeights(store.get("weights", {}));
+    setLoaded(true);
+  }, [viewDate]);
+
+  const commitDay = useCallback((next) => { setDay(next); store.set(`day:${viewDate}`, next); }, [viewDate]);
+  const commitWeights = useCallback((next) => { setWeights(next); store.set("weights", next); }, []);
+  const flash = (msg) => { setToast(msg); setTimeout(() => setToast(""), 2200); };
+
+  const shiftDate = (n) => {
+    const d = dObj(viewDate); d.setDate(d.getDate() + n);
+    const s = fmtDate(d);
+    if (s > todayStr()) return;
+    setViewDate(s); setOpenGroup(null);
+  };
+
+  const baseType = day.override || weekdayType(dObj(viewDate));
+  const dt = DAY_TYPES[baseType];
+  const targets = targetsFor(viewDate, day);
+
+  const totals = useMemo(() => day.meals.reduce((a, m) => ({ cal: a.cal + m.cal, p: a.p + m.p, c: a.c + m.c, f: a.f + m.f }), { cal: 0, p: 0, c: 0, f: 0 }), [day.meals]);
+  const rem = { cal: targets.cal - totals.cal, p: targets.p - totals.p, c: targets.c - totals.c, f: targets.f - totals.f };
+
+  // ── Weekly balance: last 7 calendar days ending today, logged days only ──
+  const weekStats = useMemo(() => {
+    let intake = 0, target = 0, n = 0;
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(); d.setDate(d.getDate() - i);
+      const ds = fmtDate(d);
+      const dd = ds === viewDate ? day : store.get(`day:${ds}`, null);
+      if (dd && dd.meals && dd.meals.length > 0) {
+        intake += dd.meals.reduce((s, m) => s + m.cal, 0);
+        target += targetsFor(ds, dd).cal;
+        n++;
+      }
+    }
+    return { n, avgIn: n ? Math.round(intake / n) : 0, avgTgt: n ? Math.round(target / n) : 0 };
+  }, [viewDate, day]);
+
+  // ── Recovery suggestion: yesterday had a hard/long run or a big deficit ──
+  const suggestRecovery = useMemo(() => {
+    if (!isToday || baseType === "recovery" || day.ill) return false;
+    const y = new Date(); y.setDate(y.getDate() - 1);
+    const ys = fmtDate(y);
+    const yd = store.get(`day:${ys}`, null);
+    if (!yd || !yd.meals || yd.meals.length === 0) return false;
+    const yIntake = yd.meals.reduce((s, m) => s + m.cal, 0);
+    const yTarget = targetsFor(ys, yd).cal;
+    return yd.run === "hard" || yd.run === "long" || (yTarget - yIntake) > 450;
+  }, [isToday, baseType, day, viewDate]);
+
+  // ── Decision engine — anchored to hours until bedtime, not clock time ──
+  const decision = useMemo(() => {
+    if (!isToday) {
+      if (day.meals.length === 0) return { txt: "Back-fill mode: no meals logged for this day yet. Add what you remember - an estimate beats a blank.", color: T.dim };
+      if (rem.p > 15) return { txt: `This day closed ${rem.p}g protein short of target. Logged for the record - the weekly average absorbs it.`, color: T.amber };
+      return { txt: "This day closed with protein target met. Good record.", color: T.green };
+    }
+    if (day.ill) return { txt: "Illness mode: maintenance calories, walking only, sleep first. Resume the cut 48h after symptoms clear.", color: T.amber };
+    const now = new Date();
+    const hoursLeft = Math.max(0, BEDTIME - (now.getHours() + now.getMinutes() / 60));
+    if (rem.p <= 0 && rem.cal >= -80) return { txt: "Protein target hit. Anything else today is optional - stop when satisfied.", color: T.green };
+    if (rem.cal < -100) return { txt: `${Math.abs(rem.cal)} cal over budget. No compensation tonight - return to plan tomorrow. One day doesn't move the trend.`, color: T.red };
+    if (hoursLeft <= 7 && rem.p > 60) {
+      const dinner = Math.min(rem.p - 16, 55);
+      return { txt: `${Math.round(hoursLeft)}h until bed and ${rem.p}g P to go. Dinner must carry ~${dinner}g - choose the 220-250g portion.`, color: T.amber };
+    }
+    if (hoursLeft <= 2.5 && rem.p > 20) return { txt: `${rem.p}g P still needed with ~${Math.round(hoursLeft * 10) / 10}h left. Pre-bed casein covers ~16g - add a second serving if the gap is larger.`, color: T.amber };
+    if (rem.p > 0) return { txt: `On track. ${rem.p}g protein and ${Math.max(0, rem.cal)} cal remaining, ~${Math.round(hoursLeft)}h until bed.`, color: T.dim };
+    return { txt: "Day complete. Log tomorrow's weigh-in first thing.", color: T.green };
+  }, [rem, day, isToday]);
+
+  const addMeal = (m) => commitDay({ ...day, meals: [...day.meals, { ...m, id: Date.now() + Math.random() }] });
+  const delMeal = (id) => commitDay({ ...day, meals: day.meals.filter((m) => m.id !== id) });
+  const addCustom = () => {
+    const cal = +custom.cal || 0, p = +custom.p || 0, c = +custom.c || 0, f = +custom.f || 0;
+    if (!custom.name && !cal) return;
+    addMeal({ name: custom.name || "Custom entry", cal, p, c, f });
+    setCustom({ name: "", cal: "", p: "", c: "", f: "" });
+  };
+
+  const weightRows = useMemo(() => Object.entries(weights).sort((a, b) => b[0].localeCompare(a[0])), [weights]);
+  const rolling = useMemo(() => {
+    const sorted = Object.entries(weights).sort((a, b) => b[0].localeCompare(a[0]));
+    const last7 = sorted.slice(0, 7).map(([, v]) => v);
+    const prev7 = sorted.slice(7, 14).map(([, v]) => v);
+    const avg = (arr) => arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : null;
+    const cur = avg(last7), prev = avg(prev7);
+    let verdict = null;
+    if (cur != null && prev != null) {
+      const loss = prev - cur;
+      if (loss >= 0.6 && loss <= 1.0) verdict = { txt: `Lost ${loss.toFixed(1)} lbs/wk - on target. Maintain all targets exactly.`, color: T.green };
+      else if (loss > 1.0) verdict = { txt: `Lost ${loss.toFixed(1)} lbs/wk - too fast. Add 150 cal to training days (carbs only). Protect muscle.`, color: T.amber };
+      else if (loss >= 0.2) verdict = { txt: `Lost ${loss.toFixed(1)} lbs/wk - slow. Check unlogged meals first, then trim 100 cal from rest days.`, color: T.amber };
+      else verdict = { txt: `Flat/gaining (${loss.toFixed(1)} lbs). Audit tracking honestly this week before changing targets.`, color: T.red };
+    }
+    return { cur, prev, verdict, n: last7.length };
+  }, [weights]);
+
+  const logWeight = () => {
+    const v = parseFloat(wInput);
+    if (!v || v < 80 || v > 400) return;
+    commitWeights({ ...weights, [viewDate]: v });
+    setWInput(""); flash(isToday ? "Weight logged" : `Weight logged for ${viewDate}`);
+  };
+
+  const exportData = () => {
+    const dump = {};
+    store.allKeys().filter(k => k === "weights" || k.startsWith("day:")).forEach(k => { dump[k] = store.get(k, null); });
+    const blob = new Blob([JSON.stringify(dump, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `cut-command-backup-${todayStr()}.json`;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+    flash("Backup downloaded");
+  };
+
+  const importData = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const dump = JSON.parse(reader.result);
+        let n = 0;
+        Object.entries(dump).forEach(([k, v]) => {
+          if ((k === "weights" || k.startsWith("day:")) && v != null) { store.set(k, v); n++; }
+        });
+        setDay(store.get(`day:${viewDate}`, EMPTY_DAY));
+        setWeights(store.get("weights", {}));
+        flash(`Restored ${n} records`);
+      } catch { flash("Import failed - not a valid backup file"); }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  if (!loaded) return <div style={{ minHeight: "100vh", background: T.bg, display: "flex", alignItems: "center", justifyContent: "center", color: T.dim, fontFamily: mono, fontSize: 13 }}>LOADING...</div>;
+
+  const pctP = Math.min(1, totals.p / targets.p);
+  const weekDelta = weekStats.avgIn - weekStats.avgTgt;
+
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, color: T.text, fontFamily: sans, paddingBottom: 40 }}>
+      {toast && <div style={{ position: "fixed", top: 12, left: "50%", transform: "translateX(-50%)", zIndex: 50, background: T.green, color: T.bg, padding: "8px 18px", borderRadius: 20, fontSize: 13, fontWeight: 700, fontFamily: mono }}>{toast}</div>}
+
+      <div style={{ padding: "18px 16px 12px", borderBottom: `1px solid ${T.line}`, paddingTop: "max(18px, env(safe-area-inset-top))" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <button onClick={() => shiftDate(-1)} style={{ background: T.panel, color: T.dim, borderRadius: 6, width: 34, height: 34, fontSize: 16, border: `1px solid ${T.line}` }}>{"\u2039"}</button>
+          <div style={{ textAlign: "center" }}>
+            <div style={{ fontSize: 11, letterSpacing: 3, color: T.faint }}>CUT COMMAND{!isToday && " · PAST DAY"}</div>
+            <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: 0.5, marginTop: 2, color: isToday ? T.text : T.amber }}>
+              {dObj(viewDate).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })}
+            </div>
+          </div>
+          <button onClick={() => shiftDate(1)} disabled={isToday} style={{ background: T.panel, color: isToday ? T.line : T.dim, borderRadius: 6, width: 34, height: 34, fontSize: 16, border: `1px solid ${T.line}` }}>{"\u203A"}</button>
+        </div>
+        <div style={{ display: "flex", justifyContent: "center", marginTop: 8 }}>
+          <div style={{ fontFamily: mono, fontSize: 12, fontWeight: 700, padding: "4px 12px", borderRadius: 4, color: day.ill ? T.bg : dt.tint, background: day.ill ? T.amber : "transparent", border: `1px solid ${day.ill ? T.amber : dt.tint}` }}>{day.ill ? "ILLNESS" : dt.label}</div>
+        </div>
+        {!isToday && <button onClick={() => setViewDate(todayStr())} style={{ display: "block", margin: "8px auto 0", background: "transparent", color: T.blue, fontSize: 12, fontFamily: mono, letterSpacing: 1 }}>JUMP TO TODAY</button>}
+        <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+          {[["today", "LOG"], ["weigh", "WEIGH-IN"]].map(([k, l]) => (
+            <button key={k} onClick={() => setTab(k)} style={{ flex: 1, padding: "9px 0", borderRadius: 6, fontSize: 12, fontWeight: 700, letterSpacing: 2, fontFamily: mono, background: tab === k ? T.panel2 : "transparent", color: tab === k ? T.text : T.faint, border: `1px solid ${tab === k ? T.line : "transparent"}` }}>{l}</button>
+          ))}
+        </div>
+      </div>
+
+      {tab === "today" && (
+        <div style={{ padding: 16 }}>
+          {weekStats.n >= 2 && (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 12px", marginBottom: 12, borderRadius: 6, background: T.panel, border: `1px solid ${T.line}`, fontFamily: mono, fontSize: 12 }}>
+              <span style={{ color: T.faint, letterSpacing: 1 }}>7-DAY ({weekStats.n} logged)</span>
+              <span style={{ color: T.dim }}>avg {weekStats.avgIn} / {weekStats.avgTgt} tgt
+                <span style={{ marginLeft: 8, fontWeight: 700, color: Math.abs(weekDelta) <= 100 ? T.green : weekDelta < 0 ? T.blue : T.amber }}>{weekDelta > 0 ? "+" : ""}{weekDelta}</span>
+              </span>
+            </div>
+          )}
+
+          {suggestRecovery && (
+            <button onClick={() => commitDay({ ...day, override: "recovery" })} style={{ width: "100%", textAlign: "left", padding: "11px 14px", marginBottom: 12, borderRadius: 8, background: "#1E1A2E", border: `1px solid ${T.violet}`, color: T.text, fontSize: 13.5, lineHeight: 1.4 }}>
+              <span style={{ color: T.violet, fontWeight: 700, fontFamily: mono, fontSize: 11, letterSpacing: 1.5 }}>SUGGESTION » </span>
+              Yesterday logged a hard run or a big deficit. Tap to switch today to RECOVERY (1,700 cal, carbs up) - refill the tank instead of digging deeper.
+            </button>
+          )}
+
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 14 }}>
+            {Object.entries(DAY_TYPES).map(([k, v]) => (
+              <button key={k} onClick={() => commitDay({ ...day, override: k === weekdayType(dObj(viewDate)) ? null : k })} style={{ padding: "6px 10px", borderRadius: 5, fontSize: 11, fontWeight: 600, background: baseType === k ? v.tint : T.panel, color: baseType === k ? T.bg : T.dim, border: `1px solid ${baseType === k ? v.tint : T.line}` }}>{v.label}</button>
+            ))}
+            <select value={day.run} onChange={(e) => commitDay({ ...day, run: e.target.value })} style={{ padding: "6px 8px", borderRadius: 5, fontSize: 11, background: T.panel, color: T.dim, border: `1px solid ${T.line}` }}>
+              {Object.entries(RUN_TIERS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+            </select>
+            <button onClick={() => commitDay({ ...day, ill: !day.ill })} style={{ padding: "6px 10px", borderRadius: 5, fontSize: 11, fontWeight: 600, background: day.ill ? T.amber : T.panel, color: day.ill ? T.bg : T.dim, border: `1px solid ${day.ill ? T.amber : T.line}` }}>Sick</button>
+          </div>
+
+          <div style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 10, padding: 16 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <div style={{ fontSize: 11, letterSpacing: 2.5, color: T.faint }}>PROTEIN - THE CONSTRAINT</div>
+              <div style={{ fontFamily: mono, fontSize: 12, color: T.dim }}>{totals.p} / {targets.p}g</div>
+            </div>
+            <div style={{ fontFamily: mono, fontSize: 52, fontWeight: 700, lineHeight: 1.1, margin: "6px 0 10px", color: rem.p <= 0 ? T.green : pctP > 0.6 ? T.text : T.amber }}>{rem.p > 0 ? rem.p : "OK"}<span style={{ fontSize: 20, color: T.faint }}>{rem.p > 0 ? "g to go" : " done"}</span></div>
+            <Gauge value={totals.p} max={targets.p} color={rem.p <= 0 ? T.green : T.blue} />
+          </div>
+
+          <div style={{ display: "flex", gap: 8, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 10, padding: "14px 8px", marginTop: 10 }}>
+            <Stat label="CAL LEFT" val={rem.cal} sub={`of ${targets.cal}`} color={rem.cal < 0 ? T.red : T.text} />
+            <Stat label="CARBS LEFT" val={`${rem.c}g`} sub={`of ${targets.c}`} color={rem.c < -15 ? T.amber : T.text} />
+            <Stat label="FAT LEFT" val={`${rem.f}g`} sub={`of ${targets.f}`} color={rem.f < -8 ? T.amber : T.text} />
+          </div>
+
+          <div style={{ marginTop: 10, padding: "12px 14px", borderRadius: 8, fontSize: 14, lineHeight: 1.45, background: T.panel2, borderLeft: `3px solid ${decision.color}`, color: T.text }}>
+            <span style={{ color: decision.color, fontWeight: 700, fontFamily: mono, fontSize: 11, letterSpacing: 1.5 }}>NEXT MOVE » </span>{decision.txt}
+          </div>
+
+          <div style={{ marginTop: 18 }}>
+            <div style={{ fontSize: 11, letterSpacing: 2.5, color: T.faint, marginBottom: 8 }}>LOG A MEAL - ONE TAP</div>
+            {PRESETS.map((g) => (
+              <div key={g.group} style={{ marginBottom: 6 }}>
+                <button onClick={() => setOpenGroup(openGroup === g.group ? null : g.group)} style={{ width: "100%", textAlign: "left", padding: "11px 14px", borderRadius: 7, background: T.panel, color: T.text, fontSize: 14, fontWeight: 600, border: `1px solid ${T.line}`, display: "flex", justifyContent: "space-between" }}>{g.group}<span style={{ color: T.faint }}>{openGroup === g.group ? "-" : "+"}</span></button>
+                {openGroup === g.group && (
+                  <div style={{ padding: "6px 0 2px" }}>
+                    {g.items.map((m) => (
+                      <button key={m.name} onClick={() => addMeal(m)} style={{ width: "100%", textAlign: "left", padding: "10px 14px", marginTop: 4, borderRadius: 6, background: T.panel2, border: `1px solid ${T.line}`, color: T.text, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span style={{ fontSize: 13.5 }}>{m.name}</span><span style={{ fontFamily: mono, fontSize: 11, color: T.dim, whiteSpace: "nowrap", marginLeft: 8 }}>{m.cal} · {m.p}P</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+
+            <div style={{ marginTop: 10, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 8, padding: 12 }}>
+              <div style={{ fontSize: 11, letterSpacing: 2, color: T.faint, marginBottom: 8 }}>CUSTOM ENTRY</div>
+              <input placeholder="Name (e.g. restaurant estimate)" value={custom.name} onChange={(e) => setCustom({ ...custom, name: e.target.value })} style={{ width: "100%", padding: "9px 10px", borderRadius: 5, background: T.bg, border: `1px solid ${T.line}`, color: T.text, fontSize: 13, marginBottom: 8 }} />
+              <div style={{ display: "flex", gap: 6 }}>
+                {[["cal","cal"],["p","P g"],["c","C g"],["f","F g"]].map(([k, ph]) => (
+                  <input key={k} placeholder={ph} inputMode="numeric" value={custom[k]} onChange={(e) => setCustom({ ...custom, [k]: e.target.value.replace(/[^0-9]/g,"") })} style={{ flex: 1, minWidth: 0, padding: "9px 8px", borderRadius: 5, background: T.bg, border: `1px solid ${T.line}`, color: T.text, fontSize: 13, fontFamily: mono, textAlign: "center" }} />
+                ))}
+              </div>
+              <button onClick={addCustom} style={{ width: "100%", marginTop: 8, padding: "10px 0", borderRadius: 6, background: T.blue, color: T.bg, fontWeight: 700, fontSize: 13, letterSpacing: 1 }}>ADD ENTRY</button>
+            </div>
+          </div>
+
+          {day.meals.length > 0 && (
+            <div style={{ marginTop: 18 }}>
+              <div style={{ fontSize: 11, letterSpacing: 2.5, color: T.faint, marginBottom: 8 }}>LOGGED {isToday ? "TODAY" : viewDate} - {day.meals.length}</div>
+              {day.meals.map((m) => (
+                <div key={m.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 12px", marginBottom: 4, borderRadius: 6, background: T.panel, border: `1px solid ${T.line}` }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{m.name}</div>
+                    <div style={{ fontFamily: mono, fontSize: 11, color: T.dim }}>{m.cal} cal · {m.p}P / {m.c}C / {m.f}F</div>
+                  </div>
+                  <button onClick={() => delMeal(m.id)} style={{ background: "transparent", color: T.faint, fontSize: 18, padding: "4px 8px" }}>×</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === "weigh" && (
+        <div style={{ padding: 16 }}>
+          <div style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 10, padding: 16 }}>
+            <div style={{ fontSize: 11, letterSpacing: 2.5, color: T.faint }}>{isToday ? "TODAY'S WEIGH-IN - SAME TIME, SAME CONDITIONS" : `BACK-FILL WEIGH-IN FOR ${viewDate}`}</div>
+            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+              <input placeholder="e.g. 141.6" inputMode="decimal" value={wInput} onChange={(e) => setWInput(e.target.value.replace(/[^0-9.]/g,""))} style={{ flex: 1, padding: "12px", borderRadius: 6, background: T.bg, border: `1px solid ${T.line}`, color: T.text, fontSize: 20, fontFamily: mono }} />
+              <button onClick={logWeight} style={{ padding: "0 22px", borderRadius: 6, background: T.green, color: T.bg, fontWeight: 700, fontSize: 13 }}>LOG</button>
+            </div>
+            {weights[viewDate] != null && <div style={{ fontFamily: mono, fontSize: 12, color: T.dim, marginTop: 8 }}>Logged {isToday ? "today" : viewDate}: {weights[viewDate]} lbs (re-log to overwrite)</div>}
+          </div>
+
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <div style={{ flex: 1, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 10, padding: 14, textAlign: "center" }}>
+              <div style={{ fontFamily: mono, fontSize: 26, fontWeight: 700 }}>{rolling.cur ? rolling.cur.toFixed(1) : "-"}</div>
+              <div style={{ fontSize: 10, letterSpacing: 1.5, color: T.faint, marginTop: 2 }}>7-DAY AVG ({rolling.n}/7)</div>
+            </div>
+            <div style={{ flex: 1, background: T.panel, border: `1px solid ${T.line}`, borderRadius: 10, padding: 14, textAlign: "center" }}>
+              <div style={{ fontFamily: mono, fontSize: 26, fontWeight: 700, color: T.dim }}>{rolling.prev ? rolling.prev.toFixed(1) : "-"}</div>
+              <div style={{ fontSize: 10, letterSpacing: 1.5, color: T.faint, marginTop: 2 }}>PRIOR 7-DAY AVG</div>
+            </div>
+          </div>
+
+          <div style={{ marginTop: 10, padding: "12px 14px", borderRadius: 8, fontSize: 14, lineHeight: 1.45, background: T.panel2, borderLeft: `3px solid ${rolling.verdict ? rolling.verdict.color : T.line}` }}>
+            <span style={{ color: rolling.verdict ? rolling.verdict.color : T.faint, fontWeight: 700, fontFamily: mono, fontSize: 11, letterSpacing: 1.5 }}>SUNDAY VERDICT » </span>{rolling.verdict ? rolling.verdict.txt : "Log at least 8 daily weigh-ins to unlock the weekly comparison. Individual days are noise - the rolling average is the signal."}
+          </div>
+
+          {weightRows.length > 0 && (
+            <div style={{ marginTop: 18 }}>
+              <div style={{ fontSize: 11, letterSpacing: 2.5, color: T.faint, marginBottom: 8 }}>HISTORY - LAST 14</div>
+              {weightRows.slice(0, 14).map(([d, v], i) => {
+                const next = weightRows[i + 1];
+                const delta = next ? v - next[1] : null;
+                return (
+                  <div key={d} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", marginBottom: 3, borderRadius: 5, background: T.panel, border: `1px solid ${T.line}`, fontFamily: mono, fontSize: 13 }}>
+                    <span style={{ color: T.dim }}>{d}</span>
+                    <span>{v.toFixed(1)}{delta != null && <span style={{ color: delta < 0 ? T.green : delta > 0 ? T.amber : T.faint, marginLeft: 10, fontSize: 11 }}>{delta > 0 ? "+" : ""}{delta.toFixed(1)}</span>}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <button onClick={exportData} style={{ width: "100%", marginTop: 18, padding: "12px 0", borderRadius: 7, background: T.panel, color: T.text, fontWeight: 600, fontSize: 13, letterSpacing: 1, border: `1px solid ${T.line}` }}>EXPORT ALL DATA (BACKUP)</button>
+          <label htmlFor="importFile" style={{ display: "block", width: "100%", marginTop: 8, padding: "12px 0", borderRadius: 7, background: T.panel, color: T.dim, fontWeight: 600, fontSize: 13, letterSpacing: 1, border: `1px dashed ${T.line}`, textAlign: "center", cursor: "pointer" }}>IMPORT BACKUP (RESTORE)</label>
+          <input id="importFile" type="file" accept="application/json" onChange={importData} style={{ display: "none" }} />
+          <div style={{ fontSize: 11, color: T.faint, textAlign: "center", marginTop: 8, lineHeight: 1.5 }}>Export every Sunday after the weigh-in review. Import restores a backup onto a new phone or after cleared browser data.</div>
+        </div>
+      )}
+
+      <div style={{ textAlign: "center", fontSize: 10, color: T.faint, letterSpacing: 1.5, marginTop: 24, fontFamily: mono }}>SUB-15% · 10 WEEKS · PROTECT THE MUSCLE</div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
